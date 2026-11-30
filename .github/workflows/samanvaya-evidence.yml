@@ -1,0 +1,972 @@
+# Evidence contract: samanvaya-dependency-evidence-v1
+name: Samanvaya Dependency Evidence
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      components: ${{ steps.inventory.outputs.components }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12.10"
+      - name: Load reviewed dependency validation
+        working-directory: ${{ runner.temp }}
+        run: |
+          cat > dependency-manifest.py <<'SAMANVAYA_MANIFEST'
+          """Pure validation shared by hosted auditing and GitHub discovery."""
+
+          import fnmatch
+          import hashlib
+          import json
+          import re
+          import tomllib
+          from urllib.parse import urlsplit
+
+          MAX_COMPONENTS = 16
+          MAX_INPUT_BYTES = 4_000_000
+          MAX_TOTAL_BYTES = 16_000_000
+
+          PYTHON_INPUTS = {"requirements.txt", "requirements-dev.txt", "requirements.lock", "pylock.toml"}
+          OTHER_FORMATS = {
+              "pyproject.toml": "Python project declaration", "setup.py": "Python executable declaration",
+              "setup.cfg": "Python project declaration", "Pipfile": "Pipenv", "Pipfile.lock": "Pipenv",
+              "poetry.lock": "Poetry", "uv.lock": "uv", "pdm.lock": "PDM",
+              "yarn.lock": "Yarn", "pnpm-lock.yaml": "pnpm", "pnpm-workspace.yaml": "pnpm",
+              "bun.lock": "Bun", "bun.lockb": "Bun", "npm-shrinkwrap.json": "npm shrinkwrap",
+          }
+          PATH_SEGMENT = re.compile(r"[A-Za-z0-9_@.-]{1,120}")
+
+
+          def safe_path(path):
+              return (isinstance(path, str) and 0 < len(path) <= 300
+                      and all(PATH_SEGMENT.fullmatch(part) and part not in {".", ".."} and not part.endswith(".")
+                              for part in path.split("/")))
+
+
+          def dependency_format(path):
+              name = path.rsplit("/", 1)[-1]
+              if name in OTHER_FORMATS or name == ".npmrc":
+                  return OTHER_FORMATS.get(name, "Repository npm configuration is excluded")
+              if name in PYTHON_INPUTS | {"package.json", "package-lock.json"}:
+                  return "supported"
+              if re.fullmatch(r"(?:requirements[-_.].*\.txt|pylock\..*\.toml)", name):
+                  return "Unsupported Python dependency declaration or lock format"
+              return ""
+
+
+          def object_pairs(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError("Duplicate JSON keys in a dependency input")
+              return result
+
+
+          def json_object(raw):
+              result = json.loads(raw, object_pairs_hook=object_pairs)
+              if not isinstance(result, dict):
+                  raise ValueError("Expected a dependency object")
+              return result
+
+
+          def locked_python_pins(raw):
+              from packaging.utils import canonicalize_name
+              from packaging.version import Version
+
+              lock = tomllib.loads(raw.decode("utf-8"))
+              packages = lock.get("packages", [])
+              if (lock.get("lock-version") != "1.0" or any(lock.get(field) for field in ("environments", "dependency-groups", "extras"))
+                      or not isinstance(packages, list) or len(packages) > 2000):
+                  raise ValueError("Unsupported Python lock scope")
+              checked = {}
+              for package in packages:
+                  name = package.get("name")
+                  if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,179}", name)
+                          or any(field in package for field in ("marker", "vcs", "directory", "archive"))
+                          or package.get("index") not in {None, "https://pypi.org/simple", "https://pypi.org/simple/"}):
+                      raise ValueError("Unsupported Python lock package or environment")
+                  key, version = canonicalize_name(name), str(Version(package["version"]))
+                  files = [*package.get("wheels", []), *([package["sdist"]] if "sdist" in package else [])]
+                  if (key in checked or not files or any(not public_python_distribution(file, key, version) for file in files)):
+                      raise ValueError("Ambiguous or non-PyPI Python lock package")
+                  checked[key] = version
+              return [f"{name}=={version}" for name, version in sorted(checked.items())]
+
+
+          def public_python_distribution(file, package, version):
+              from packaging.utils import parse_sdist_filename, parse_wheel_filename
+
+              if not isinstance(file, dict) or "path" in file or not isinstance(file.get("url"), str):
+                  return False
+              url = urlsplit(file["url"])
+              filename = file.get("name") or url.path.rsplit("/", 1)[-1]
+              if (url.scheme != "https" or url.netloc != "files.pythonhosted.org" or url.query or url.fragment
+                      or not re.fullmatch(r"[a-f0-9]{64}", str(file.get("hashes", {}).get("sha256")))
+                      or not isinstance(filename, str)):
+                  return False
+              parsed = parse_wheel_filename(filename) if filename.endswith(".whl") else parse_sdist_filename(filename)
+              return parsed[0] == package and str(parsed[1]) == version
+
+
+          def workspace_paths(outer, config, lock, manifests):
+              patterns = config.get("workspaces", [])
+              if not isinstance(patterns, list) or len(patterns) > 20:
+                  raise ValueError("Unsupported npm workspace declaration")
+              if patterns != lock.get("", {}).get("workspaces", []):
+                  raise ValueError("npm workspace definitions differ from the lock")
+              result = set()
+              for pattern in patterns:
+                  if not isinstance(pattern, str) or not safe_path(pattern.replace("*", "x")) or "**" in pattern:
+                      raise ValueError("Only literal or single-segment npm workspace globs are supported")
+                  segments = pattern.split("/")
+                  matches = [path for path in manifests if path.startswith(outer)
+                             and len(parts := path[len(outer):].split("/")[:-1]) == len(segments)
+                             and all(fnmatch.fnmatchcase(part, glob) for part, glob in zip(parts, segments))]
+                  if not matches:
+                      raise ValueError("npm workspace pattern matches no manifest")
+                  result.update(matches)
+              if len(result) > 20:
+                  raise ValueError("npm workspace scope exceeds bounds")
+              return sorted(result)
+
+
+          def validate_npm(outer, files, manifests):
+              package = json_object(files[outer + "package.json"])
+              lock = json_object(files[outer + "package-lock.json"])
+              entries = lock.get("packages")
+              if (lock.get("lockfileVersion") not in {2, 3} or not isinstance(entries, dict)
+                      or not 1 <= len(entries) <= 20_000 or not isinstance(entries.get(""), dict)):
+                  raise ValueError("A bounded npm lockfile v2 or v3 is required")
+              workspaces = workspace_paths(outer, package, entries, manifests)
+              workspace_dirs = {path[len(outer):].removesuffix("/package.json") for path in workspaces}
+              checked = {"name", "version", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
+              for path in [outer + "package.json", *workspaces]:
+                  source = json_object(files[path])
+                  key = path[len(outer):].removesuffix("package.json").rstrip("/")
+                  stored = entries.get(key)
+                  if (not isinstance(stored, dict) or any(source.get(field) != stored.get(field) for field in checked
+                                                         if field != "name" or "name" in stored)
+                          or source.get("overrides") or source.get("publishConfig", {}).get("registry")
+                          or ("packageManager" in source and not re.fullmatch(r"npm@[0-9.]+", source["packageManager"]))):
+                      raise ValueError("npm manifest and lock disagree or npm configuration is unsupported")
+                  for field in checked - {"name", "version"}:
+                      dependencies = source.get(field, {})
+                      if (not isinstance(dependencies, dict) or any(
+                              not isinstance(spec, str) or not re.fullmatch(r"[A-Za-z0-9._*~^<>=| +!-]{1,180}", spec)
+                              for spec in dependencies.values())):
+                          raise ValueError("Non-registry npm dependency specification")
+              linked_dirs = set()
+              for path, value in entries.items():
+                  if not isinstance(value, dict) or path and not safe_path(path):
+                      raise ValueError("Invalid npm lock entry")
+                  resolved = value.get("resolved")
+                  if value.get("link") is True:
+                      if (not isinstance(resolved, str) or resolved not in workspace_dirs
+                              or not path.startswith("node_modules/")):
+                          raise ValueError("Unsupported npm lock link")
+                      linked_dirs.add(resolved)
+                  elif path and path not in workspace_dirs and resolved is not None:
+                      url = urlsplit(resolved) if isinstance(resolved, str) else urlsplit("")
+                      if (url.scheme != "https" or url.netloc != "registry.npmjs.org"
+                              or not url.path.endswith(".tgz") or url.query or url.fragment):
+                          raise ValueError("npm lock references an unauthorized registry or source")
+              if linked_dirs != workspace_dirs:
+                  raise ValueError("npm lock does not link every discovered workspace")
+              return workspaces
+
+
+          def component(tool, paths, blobs, scope):
+              inputs = {path: hashlib.sha256(blobs[path]).hexdigest() for path in sorted(paths)}
+              identity = hashlib.sha256(json.dumps([tool, sorted(inputs)]).encode()).hexdigest()[:20]
+              return {"id": identity, "tool": tool, "inputs": inputs, "scope": scope}
+
+
+          def discover_components(blobs, unsupported):
+              components = []
+              locked_dirs = {path.removesuffix("pylock.toml") for path in blobs if path.rsplit("/", 1)[-1] == "pylock.toml"}
+              for path, raw in blobs.items():
+                  filename = path.rsplit("/", 1)[-1]
+                  if filename not in PYTHON_INPUTS:
+                      continue
+                  if filename == "pylock.toml":
+                      try:
+                          locked_python_pins(raw)
+                      except (ValueError, TypeError, KeyError, AttributeError):
+                          unsupported.append({"path": path, "reason": "Unsupported Python lock source or environment"})
+                          continue
+                      components.append(component("pip-audit", [path], blobs, "resolved_python_lock"))
+                  elif path.removesuffix(filename) not in locked_dirs:
+                      components.append(component("pip-audit", [path], blobs, "exact_python_pins"))
+              unsupported = [entry for entry in unsupported if not (
+                  entry["path"].rsplit("/", 1)[-1] == "pyproject.toml"
+                  and entry["path"].removesuffix("pyproject.toml") in locked_dirs
+              )]
+              packages = {path for path in blobs if path.rsplit("/", 1)[-1] == "package.json"}
+              covered, workspace_members = set(), set()
+              for path in sorted(blobs):
+                  if path.rsplit("/", 1)[-1] != "package-lock.json":
+                      continue
+                  outer = path.removesuffix("package-lock.json")
+                  package = outer + "package.json"
+                  if package not in packages or any(item["path"].removesuffix(item["path"].rsplit("/", 1)[-1]) == outer
+                                                    and item["reason"] in {"Yarn", "pnpm", "Bun", "npm shrinkwrap"}
+                                                    for item in unsupported):
+                      unsupported.append({"path": path, "reason": "Ambiguous npm manifest or package manager"})
+                      continue
+                  try:
+                      members = validate_npm(outer, blobs, packages)
+                  except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+                      unsupported.append({"path": path, "reason": "Unsupported or inconsistent npm lock and workspace inputs"})
+                      continue
+                  if workspace_members.intersection([package, *members]) or covered.intersection(members):
+                      raise ValueError("Overlapping npm dependency components")
+                  workspace_members.update(members)
+                  covered.add(package)
+                  components.append(component("npm-audit", [package, path, *members], blobs, "npm_lock_inventory"))
+              unsupported.extend({"path": path, "reason": "npm package has no supported lockfile"}
+                                 for path in sorted(packages - covered - workspace_members))
+              if len(components) > MAX_COMPONENTS:
+                  raise ValueError("Dependency component count exceeds workflow limits")
+              return components, unsupported
+
+          SAMANVAYA_MANIFEST
+      - name: Install input validator
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple packaging==25.0
+      - name: Discover dependency components at the exact Git revision
+        id: inventory
+        working-directory: ${{ runner.temp }}
+        env:
+          EVIDENCE_DISCOVERY: "1"
+        run: |
+          python -I - <<'SAMANVAYA_AUDIT'
+          from os import environ
+          from pathlib import Path
+          from runpy import run_path
+          validators = run_path(str(Path(environ["RUNNER_TEMP"]) / "dependency-manifest.py"))
+          MAX_TOTAL_BYTES = validators["MAX_TOTAL_BYTES"]
+          dependency_format = validators["dependency_format"]
+          discover_components = validators["discover_components"]
+          locked_python_pins = validators["locked_python_pins"]
+          safe_path = validators["safe_path"]
+          validate_npm = validators["validate_npm"]
+          """Run audited Git blobs in an isolated Actions job. Embedded in the generated workflow."""
+
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          if __package__:
+              from integrations.github.dependency_manifest import (
+                  MAX_TOTAL_BYTES, dependency_format, discover_components, locked_python_pins, safe_path, validate_npm,
+              )
+
+          PIP_AUDIT_VERSION = "2.10.1"
+          NPM_VERSION = "11.17.0"
+          INPUT_LIMIT = 4_000_000
+
+
+          def plain_env(home):
+              return {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
+                      "PIP_CONFIG_FILE": os.devnull, "NPM_CONFIG_USERCONFIG": str(Path(home) / "empty-user-config"),
+                      "NPM_CONFIG_GLOBALCONFIG": str(Path(home) / "empty-global-config"), "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_CONFIG_GLOBAL": os.devnull, "CI": "true"}
+
+
+          def source_blob(path, revision, workspace, env):
+              if not all(re.fullmatch(r"[A-Za-z0-9_@.-]{1,120}", part) and part not in {".", ".."}
+                         for part in path.split("/")) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+                  raise ValueError("Invalid audit source path")
+              args = {"cwd": workspace, "env": env, "timeout": 10, "check": True, "capture_output": True}
+              tree = subprocess.run(["git", "--literal-pathspecs", "ls-tree", "-z", revision, "--", path], **args).stdout
+              match = re.fullmatch(rb"100(?:644|755) blob ([a-f0-9]{40})\t" + re.escape(path.encode()) + rb"\0", tree)
+              if not match:
+                  raise ValueError("Audit input is missing or is not a regular Git blob")
+              oid = match[1].decode()
+              size = int(subprocess.run(["git", "cat-file", "-s", oid], **args).stdout)
+              if not 0 <= size <= INPUT_LIMIT:
+                  raise ValueError("Audit input exceeds bounds")
+              return subprocess.run(["git", "cat-file", "blob", oid], **args).stdout
+
+
+          def inventory_job():
+              workspace = Path(os.environ["GITHUB_WORKSPACE"])
+              revision = os.environ["GITHUB_SHA"]
+              if not re.fullmatch(r"[a-f0-9]{40}", revision):
+                  raise ValueError("Expected an exact Git revision")
+              with tempfile.TemporaryDirectory() as directory:
+                  env = plain_env(directory)
+                  output = subprocess.run(["git", "ls-tree", "-r", "-z", revision],
+                                          cwd=workspace, env=env, check=True, timeout=30, capture_output=True).stdout
+                  if output.count(b"\0") > 30_000 or len(output) > 12_000_000:
+                      raise ValueError("Git tree exceeds workflow inventory bounds")
+                  blobs, unsupported, matched, total = {}, [], set(), 0
+                  for row in output.split(b"\0"):
+                      if not row:
+                          continue
+                      entry, separator, raw_path = row.partition(b"\t")
+                      path = os.fsdecode(raw_path)
+                      if entry.startswith(b"160000 commit "):
+                          if not separator or not safe_path(path) or len(unsupported) >= 100:
+                              raise ValueError("Unsafe Git submodule inventory")
+                          unsupported.append({"path": path, "reason": "Git submodule dependency inputs are not inventoried"})
+                          continue
+                      kind = dependency_format(path)
+                      if not kind:
+                          continue
+                      if (not separator or not safe_path(path) or not entry.startswith((b"100644 blob ", b"100755 blob "))
+                              or path in matched or len(matched) >= 200):
+                          raise ValueError("Unsafe or incomplete dependency inventory")
+                      matched.add(path)
+                      if kind == "supported":
+                          raw = source_blob(path, revision, workspace, env)
+                          total += len(raw)
+                          if total > MAX_TOTAL_BYTES or len(blobs) >= 100:
+                              raise ValueError("Git blobs exceed workflow inventory bounds")
+                          blobs[path] = raw
+                      else:
+                          unsupported.append({"path": path, "reason": kind})
+              components, _ = discover_components(dict(sorted(blobs.items())), unsupported)
+              matrix = [{"id": item["id"], "tool": item["tool"], "scope": item["scope"],
+                         "paths": sorted(item["inputs"])} for item in components]
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as result:
+                  result.write("components=" + json.dumps(matrix, separators=(",", ":")) + "\n")
+
+
+          def python_pins(raw):
+              from packaging.requirements import InvalidRequirement, Requirement
+              from packaging.utils import canonicalize_name
+              from packaging.version import InvalidVersion, Version
+
+              data, skipped, seen = [], [], {}
+              for index, raw_line in enumerate(raw.decode("utf-8").splitlines(), 1):
+                  text = re.split(r"\s+#", raw_line.strip(), maxsplit=1)[0]
+                  if not text or text.startswith("#"):
+                      continue
+                  try:
+                      parsed = Requirement(text)
+                      pins = list(parsed.specifier)
+                      if parsed.marker or parsed.url or len(pins) != 1 or pins[0].operator != "==" or "*" in pins[0].version:
+                          raise ValueError
+                      key, version = canonicalize_name(parsed.name), str(Version(pins[0].version))
+                  except (InvalidRequirement, InvalidVersion, ValueError):
+                      skipped.append(index)
+                      continue
+                  if key in seen and seen[key] != version:
+                      raise ValueError("Conflicting Python pins")
+                  if key not in seen:
+                      data.append(f"{key}=={version}")
+                      seen[key] = version
+              return data, skipped
+
+
+          def audit(component, workspace, output, meta):
+              with tempfile.TemporaryDirectory() as directory:
+                  home = Path(directory)
+                  env = plain_env(home)
+                  inputs = {path: source_blob(path, meta["revision"], workspace, env) for path in component["paths"]}
+                  meta["audit"]["inputs"] = {path: hashlib.sha256(raw).hexdigest() for path, raw in inputs.items()}
+                  tool = component["tool"]
+                  if tool == "pip-audit":
+                      raw = next(iter(inputs.values()))
+                      resolved = component["scope"] == "resolved_python_lock"
+                      pins, skipped = (locked_python_pins(raw), []) if resolved else python_pins(raw)
+                      meta["audit"]["skipped_lines"] = skipped[:100]
+                      meta["audit"]["skipped_count"] = len(skipped)
+                      if not pins and not resolved:
+                          meta["audit"].update(status="skipped", reason="no_exact_python_pins")
+                          return
+                      # Includes, markers, private indexes and local sources never reach the auditor.
+                      if not resolved and any(line.lstrip().startswith(b"-") for line in raw.splitlines()):
+                          meta["audit"].update(status="skipped", reason="unsupported_python_options")
+                          return
+                      (home / "pins.txt").write_text("\n".join(pins) + "\n", encoding="ascii")
+                      command = ["pip-audit", "--disable-pip", "--no-deps", "-r", "pins.txt",
+                                 "--format", "json", "--progress-spinner", "off", "--timeout", "10"]
+                      status = "complete" if resolved else "partial"
+                      workdir = home
+                  else:
+                      # Revalidate changed inputs before npm sees them or sends dependency names to the registry.
+                      outer = next(path for path in inputs if path.rsplit("/", 1)[-1] == "package-lock.json").removesuffix("package-lock.json")
+                      expected = sorted(set(inputs) - {outer + "package.json", outer + "package-lock.json"})
+                      if validate_npm(outer, inputs, set(inputs) - {outer + "package-lock.json"}) != expected:
+                          meta["audit"].update(status="skipped", reason="unsupported_npm_inputs")
+                          return
+                      for path, raw in inputs.items():
+                          target = home / path[len(outer):]
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          target.write_bytes(raw)
+                      command = ["npm", "audit", "--json", "--package-lock-only", "--ignore-scripts", "--audit-level=info",
+                                 "--registry=https://registry.npmjs.org", "--fetch-retries=1",
+                                 "--fetch-timeout=15000", "--include=dev", "--include=optional", "--include=peer"]
+                      if expected:
+                          command.extend(["--workspaces", "--include-workspace-root"])
+                      status = "complete"
+                      workdir = home
+                  meta["audit"].update(status="failed", reason="auditor_failed")
+                  result = subprocess.run(command, env=env, cwd=workdir, capture_output=True, timeout=300, check=False)
+                  if len(result.stdout) > INPUT_LIMIT:
+                      return
+                  report = json.loads(result.stdout)
+                  if tool == "pip-audit":
+                      records = report.get("dependencies")
+                      if not isinstance(records, list) or any(not isinstance(item.get("vulns"), list) or item.get("skip_reason") for item in records):
+                          return
+                      findings = sum(len(item["vulns"]) for item in records)
+                  else:
+                      findings = report.get("metadata", {}).get("vulnerabilities", {}).get("total")
+                      if report.get("auditReportVersion") != 2 or type(findings) is not int or findings < 0:
+                          return
+                  if report.get("error") or result.returncode != int(findings > 0):
+                      return
+                  (output / f"{tool}.json").write_bytes(result.stdout)
+                  meta["audit"]["status"] = status
+                  meta["audit"].pop("reason")
+
+
+          def run():
+              component = json.loads(os.environ["EVIDENCE_COMPONENT"])
+              audit_tool = component["tool"]
+              output = Path(os.environ["RUNNER_TEMP"]) / "dependency-evidence"
+              output.mkdir()
+              metadata = {
+                  "schema": "samanvaya-dependency-evidence-v1",
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "repository_id": int(os.environ["GITHUB_REPOSITORY_ID"]),
+                  "revision": os.environ["GITHUB_SHA"],
+                  "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+                  "event": os.environ["GITHUB_EVENT_NAME"],
+                  "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "component": component["id"],
+                  "artifact_name": f"dependency-advisories-{component['id']}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+                  "audit": {"tool": audit_tool, "version": PIP_AUDIT_VERSION if audit_tool == "pip-audit" else NPM_VERSION,
+                            "scope": component["scope"], "status": "unavailable", "inputs": {}},
+              }
+              try:
+                  audit(component, Path(os.environ["GITHUB_WORKSPACE"]), output, metadata)
+              except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
+                  print("Dependency audit could not complete safely")
+              metadata["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+              (output / "quality-evidence.json").write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as result:
+                  result.write(f"audit_status={metadata['audit']['status']}\n")
+
+
+          if __name__ == "__main__":
+              if os.environ.get("EVIDENCE_DISCOVERY") == "1":
+                  inventory_job()
+              else:
+                  run()
+
+          SAMANVAYA_AUDIT
+  dependency-audit:
+    needs: discover
+    if: needs.discover.outputs.components != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.components) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12.10"
+      - name: Load reviewed dependency validation
+        working-directory: ${{ runner.temp }}
+        run: |
+          cat > dependency-manifest.py <<'SAMANVAYA_MANIFEST'
+          """Pure validation shared by hosted auditing and GitHub discovery."""
+
+          import fnmatch
+          import hashlib
+          import json
+          import re
+          import tomllib
+          from urllib.parse import urlsplit
+
+          MAX_COMPONENTS = 16
+          MAX_INPUT_BYTES = 4_000_000
+          MAX_TOTAL_BYTES = 16_000_000
+
+          PYTHON_INPUTS = {"requirements.txt", "requirements-dev.txt", "requirements.lock", "pylock.toml"}
+          OTHER_FORMATS = {
+              "pyproject.toml": "Python project declaration", "setup.py": "Python executable declaration",
+              "setup.cfg": "Python project declaration", "Pipfile": "Pipenv", "Pipfile.lock": "Pipenv",
+              "poetry.lock": "Poetry", "uv.lock": "uv", "pdm.lock": "PDM",
+              "yarn.lock": "Yarn", "pnpm-lock.yaml": "pnpm", "pnpm-workspace.yaml": "pnpm",
+              "bun.lock": "Bun", "bun.lockb": "Bun", "npm-shrinkwrap.json": "npm shrinkwrap",
+          }
+          PATH_SEGMENT = re.compile(r"[A-Za-z0-9_@.-]{1,120}")
+
+
+          def safe_path(path):
+              return (isinstance(path, str) and 0 < len(path) <= 300
+                      and all(PATH_SEGMENT.fullmatch(part) and part not in {".", ".."} and not part.endswith(".")
+                              for part in path.split("/")))
+
+
+          def dependency_format(path):
+              name = path.rsplit("/", 1)[-1]
+              if name in OTHER_FORMATS or name == ".npmrc":
+                  return OTHER_FORMATS.get(name, "Repository npm configuration is excluded")
+              if name in PYTHON_INPUTS | {"package.json", "package-lock.json"}:
+                  return "supported"
+              if re.fullmatch(r"(?:requirements[-_.].*\.txt|pylock\..*\.toml)", name):
+                  return "Unsupported Python dependency declaration or lock format"
+              return ""
+
+
+          def object_pairs(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError("Duplicate JSON keys in a dependency input")
+              return result
+
+
+          def json_object(raw):
+              result = json.loads(raw, object_pairs_hook=object_pairs)
+              if not isinstance(result, dict):
+                  raise ValueError("Expected a dependency object")
+              return result
+
+
+          def locked_python_pins(raw):
+              from packaging.utils import canonicalize_name
+              from packaging.version import Version
+
+              lock = tomllib.loads(raw.decode("utf-8"))
+              packages = lock.get("packages", [])
+              if (lock.get("lock-version") != "1.0" or any(lock.get(field) for field in ("environments", "dependency-groups", "extras"))
+                      or not isinstance(packages, list) or len(packages) > 2000):
+                  raise ValueError("Unsupported Python lock scope")
+              checked = {}
+              for package in packages:
+                  name = package.get("name")
+                  if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,179}", name)
+                          or any(field in package for field in ("marker", "vcs", "directory", "archive"))
+                          or package.get("index") not in {None, "https://pypi.org/simple", "https://pypi.org/simple/"}):
+                      raise ValueError("Unsupported Python lock package or environment")
+                  key, version = canonicalize_name(name), str(Version(package["version"]))
+                  files = [*package.get("wheels", []), *([package["sdist"]] if "sdist" in package else [])]
+                  if (key in checked or not files or any(not public_python_distribution(file, key, version) for file in files)):
+                      raise ValueError("Ambiguous or non-PyPI Python lock package")
+                  checked[key] = version
+              return [f"{name}=={version}" for name, version in sorted(checked.items())]
+
+
+          def public_python_distribution(file, package, version):
+              from packaging.utils import parse_sdist_filename, parse_wheel_filename
+
+              if not isinstance(file, dict) or "path" in file or not isinstance(file.get("url"), str):
+                  return False
+              url = urlsplit(file["url"])
+              filename = file.get("name") or url.path.rsplit("/", 1)[-1]
+              if (url.scheme != "https" or url.netloc != "files.pythonhosted.org" or url.query or url.fragment
+                      or not re.fullmatch(r"[a-f0-9]{64}", str(file.get("hashes", {}).get("sha256")))
+                      or not isinstance(filename, str)):
+                  return False
+              parsed = parse_wheel_filename(filename) if filename.endswith(".whl") else parse_sdist_filename(filename)
+              return parsed[0] == package and str(parsed[1]) == version
+
+
+          def workspace_paths(outer, config, lock, manifests):
+              patterns = config.get("workspaces", [])
+              if not isinstance(patterns, list) or len(patterns) > 20:
+                  raise ValueError("Unsupported npm workspace declaration")
+              if patterns != lock.get("", {}).get("workspaces", []):
+                  raise ValueError("npm workspace definitions differ from the lock")
+              result = set()
+              for pattern in patterns:
+                  if not isinstance(pattern, str) or not safe_path(pattern.replace("*", "x")) or "**" in pattern:
+                      raise ValueError("Only literal or single-segment npm workspace globs are supported")
+                  segments = pattern.split("/")
+                  matches = [path for path in manifests if path.startswith(outer)
+                             and len(parts := path[len(outer):].split("/")[:-1]) == len(segments)
+                             and all(fnmatch.fnmatchcase(part, glob) for part, glob in zip(parts, segments))]
+                  if not matches:
+                      raise ValueError("npm workspace pattern matches no manifest")
+                  result.update(matches)
+              if len(result) > 20:
+                  raise ValueError("npm workspace scope exceeds bounds")
+              return sorted(result)
+
+
+          def validate_npm(outer, files, manifests):
+              package = json_object(files[outer + "package.json"])
+              lock = json_object(files[outer + "package-lock.json"])
+              entries = lock.get("packages")
+              if (lock.get("lockfileVersion") not in {2, 3} or not isinstance(entries, dict)
+                      or not 1 <= len(entries) <= 20_000 or not isinstance(entries.get(""), dict)):
+                  raise ValueError("A bounded npm lockfile v2 or v3 is required")
+              workspaces = workspace_paths(outer, package, entries, manifests)
+              workspace_dirs = {path[len(outer):].removesuffix("/package.json") for path in workspaces}
+              checked = {"name", "version", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
+              for path in [outer + "package.json", *workspaces]:
+                  source = json_object(files[path])
+                  key = path[len(outer):].removesuffix("package.json").rstrip("/")
+                  stored = entries.get(key)
+                  if (not isinstance(stored, dict) or any(source.get(field) != stored.get(field) for field in checked
+                                                         if field != "name" or "name" in stored)
+                          or source.get("overrides") or source.get("publishConfig", {}).get("registry")
+                          or ("packageManager" in source and not re.fullmatch(r"npm@[0-9.]+", source["packageManager"]))):
+                      raise ValueError("npm manifest and lock disagree or npm configuration is unsupported")
+                  for field in checked - {"name", "version"}:
+                      dependencies = source.get(field, {})
+                      if (not isinstance(dependencies, dict) or any(
+                              not isinstance(spec, str) or not re.fullmatch(r"[A-Za-z0-9._*~^<>=| +!-]{1,180}", spec)
+                              for spec in dependencies.values())):
+                          raise ValueError("Non-registry npm dependency specification")
+              linked_dirs = set()
+              for path, value in entries.items():
+                  if not isinstance(value, dict) or path and not safe_path(path):
+                      raise ValueError("Invalid npm lock entry")
+                  resolved = value.get("resolved")
+                  if value.get("link") is True:
+                      if (not isinstance(resolved, str) or resolved not in workspace_dirs
+                              or not path.startswith("node_modules/")):
+                          raise ValueError("Unsupported npm lock link")
+                      linked_dirs.add(resolved)
+                  elif path and path not in workspace_dirs and resolved is not None:
+                      url = urlsplit(resolved) if isinstance(resolved, str) else urlsplit("")
+                      if (url.scheme != "https" or url.netloc != "registry.npmjs.org"
+                              or not url.path.endswith(".tgz") or url.query or url.fragment):
+                          raise ValueError("npm lock references an unauthorized registry or source")
+              if linked_dirs != workspace_dirs:
+                  raise ValueError("npm lock does not link every discovered workspace")
+              return workspaces
+
+
+          def component(tool, paths, blobs, scope):
+              inputs = {path: hashlib.sha256(blobs[path]).hexdigest() for path in sorted(paths)}
+              identity = hashlib.sha256(json.dumps([tool, sorted(inputs)]).encode()).hexdigest()[:20]
+              return {"id": identity, "tool": tool, "inputs": inputs, "scope": scope}
+
+
+          def discover_components(blobs, unsupported):
+              components = []
+              locked_dirs = {path.removesuffix("pylock.toml") for path in blobs if path.rsplit("/", 1)[-1] == "pylock.toml"}
+              for path, raw in blobs.items():
+                  filename = path.rsplit("/", 1)[-1]
+                  if filename not in PYTHON_INPUTS:
+                      continue
+                  if filename == "pylock.toml":
+                      try:
+                          locked_python_pins(raw)
+                      except (ValueError, TypeError, KeyError, AttributeError):
+                          unsupported.append({"path": path, "reason": "Unsupported Python lock source or environment"})
+                          continue
+                      components.append(component("pip-audit", [path], blobs, "resolved_python_lock"))
+                  elif path.removesuffix(filename) not in locked_dirs:
+                      components.append(component("pip-audit", [path], blobs, "exact_python_pins"))
+              unsupported = [entry for entry in unsupported if not (
+                  entry["path"].rsplit("/", 1)[-1] == "pyproject.toml"
+                  and entry["path"].removesuffix("pyproject.toml") in locked_dirs
+              )]
+              packages = {path for path in blobs if path.rsplit("/", 1)[-1] == "package.json"}
+              covered, workspace_members = set(), set()
+              for path in sorted(blobs):
+                  if path.rsplit("/", 1)[-1] != "package-lock.json":
+                      continue
+                  outer = path.removesuffix("package-lock.json")
+                  package = outer + "package.json"
+                  if package not in packages or any(item["path"].removesuffix(item["path"].rsplit("/", 1)[-1]) == outer
+                                                    and item["reason"] in {"Yarn", "pnpm", "Bun", "npm shrinkwrap"}
+                                                    for item in unsupported):
+                      unsupported.append({"path": path, "reason": "Ambiguous npm manifest or package manager"})
+                      continue
+                  try:
+                      members = validate_npm(outer, blobs, packages)
+                  except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+                      unsupported.append({"path": path, "reason": "Unsupported or inconsistent npm lock and workspace inputs"})
+                      continue
+                  if workspace_members.intersection([package, *members]) or covered.intersection(members):
+                      raise ValueError("Overlapping npm dependency components")
+                  workspace_members.update(members)
+                  covered.add(package)
+                  components.append(component("npm-audit", [package, path, *members], blobs, "npm_lock_inventory"))
+              unsupported.extend({"path": path, "reason": "npm package has no supported lockfile"}
+                                 for path in sorted(packages - covered - workspace_members))
+              if len(components) > MAX_COMPONENTS:
+                  raise ValueError("Dependency component count exceeds workflow limits")
+              return components, unsupported
+
+          SAMANVAYA_MANIFEST
+      - if: matrix.tool == 'npm-audit'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24.19.0"
+      - if: matrix.tool == 'npm-audit'
+        working-directory: ${{ runner.temp }}
+        run: test "$(npm --version)" = 11.17.0
+      - if: matrix.tool == 'pip-audit'
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple pip-audit==2.10.1
+      - name: Audit repository dependency inputs
+        id: audit
+        working-directory: ${{ runner.temp }}
+        env:
+          EVIDENCE_COMPONENT: ${{ toJSON(matrix) }}
+        run: |
+          python -I - <<'SAMANVAYA_AUDIT'
+          from os import environ
+          from pathlib import Path
+          from runpy import run_path
+          validators = run_path(str(Path(environ["RUNNER_TEMP"]) / "dependency-manifest.py"))
+          MAX_TOTAL_BYTES = validators["MAX_TOTAL_BYTES"]
+          dependency_format = validators["dependency_format"]
+          discover_components = validators["discover_components"]
+          locked_python_pins = validators["locked_python_pins"]
+          safe_path = validators["safe_path"]
+          validate_npm = validators["validate_npm"]
+          """Run audited Git blobs in an isolated Actions job. Embedded in the generated workflow."""
+
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          if __package__:
+              from integrations.github.dependency_manifest import (
+                  MAX_TOTAL_BYTES, dependency_format, discover_components, locked_python_pins, safe_path, validate_npm,
+              )
+
+          PIP_AUDIT_VERSION = "2.10.1"
+          NPM_VERSION = "11.17.0"
+          INPUT_LIMIT = 4_000_000
+
+
+          def plain_env(home):
+              return {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
+                      "PIP_CONFIG_FILE": os.devnull, "NPM_CONFIG_USERCONFIG": str(Path(home) / "empty-user-config"),
+                      "NPM_CONFIG_GLOBALCONFIG": str(Path(home) / "empty-global-config"), "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_CONFIG_GLOBAL": os.devnull, "CI": "true"}
+
+
+          def source_blob(path, revision, workspace, env):
+              if not all(re.fullmatch(r"[A-Za-z0-9_@.-]{1,120}", part) and part not in {".", ".."}
+                         for part in path.split("/")) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+                  raise ValueError("Invalid audit source path")
+              args = {"cwd": workspace, "env": env, "timeout": 10, "check": True, "capture_output": True}
+              tree = subprocess.run(["git", "--literal-pathspecs", "ls-tree", "-z", revision, "--", path], **args).stdout
+              match = re.fullmatch(rb"100(?:644|755) blob ([a-f0-9]{40})\t" + re.escape(path.encode()) + rb"\0", tree)
+              if not match:
+                  raise ValueError("Audit input is missing or is not a regular Git blob")
+              oid = match[1].decode()
+              size = int(subprocess.run(["git", "cat-file", "-s", oid], **args).stdout)
+              if not 0 <= size <= INPUT_LIMIT:
+                  raise ValueError("Audit input exceeds bounds")
+              return subprocess.run(["git", "cat-file", "blob", oid], **args).stdout
+
+
+          def inventory_job():
+              workspace = Path(os.environ["GITHUB_WORKSPACE"])
+              revision = os.environ["GITHUB_SHA"]
+              if not re.fullmatch(r"[a-f0-9]{40}", revision):
+                  raise ValueError("Expected an exact Git revision")
+              with tempfile.TemporaryDirectory() as directory:
+                  env = plain_env(directory)
+                  output = subprocess.run(["git", "ls-tree", "-r", "-z", revision],
+                                          cwd=workspace, env=env, check=True, timeout=30, capture_output=True).stdout
+                  if output.count(b"\0") > 30_000 or len(output) > 12_000_000:
+                      raise ValueError("Git tree exceeds workflow inventory bounds")
+                  blobs, unsupported, matched, total = {}, [], set(), 0
+                  for row in output.split(b"\0"):
+                      if not row:
+                          continue
+                      entry, separator, raw_path = row.partition(b"\t")
+                      path = os.fsdecode(raw_path)
+                      if entry.startswith(b"160000 commit "):
+                          if not separator or not safe_path(path) or len(unsupported) >= 100:
+                              raise ValueError("Unsafe Git submodule inventory")
+                          unsupported.append({"path": path, "reason": "Git submodule dependency inputs are not inventoried"})
+                          continue
+                      kind = dependency_format(path)
+                      if not kind:
+                          continue
+                      if (not separator or not safe_path(path) or not entry.startswith((b"100644 blob ", b"100755 blob "))
+                              or path in matched or len(matched) >= 200):
+                          raise ValueError("Unsafe or incomplete dependency inventory")
+                      matched.add(path)
+                      if kind == "supported":
+                          raw = source_blob(path, revision, workspace, env)
+                          total += len(raw)
+                          if total > MAX_TOTAL_BYTES or len(blobs) >= 100:
+                              raise ValueError("Git blobs exceed workflow inventory bounds")
+                          blobs[path] = raw
+                      else:
+                          unsupported.append({"path": path, "reason": kind})
+              components, _ = discover_components(dict(sorted(blobs.items())), unsupported)
+              matrix = [{"id": item["id"], "tool": item["tool"], "scope": item["scope"],
+                         "paths": sorted(item["inputs"])} for item in components]
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as result:
+                  result.write("components=" + json.dumps(matrix, separators=(",", ":")) + "\n")
+
+
+          def python_pins(raw):
+              from packaging.requirements import InvalidRequirement, Requirement
+              from packaging.utils import canonicalize_name
+              from packaging.version import InvalidVersion, Version
+
+              data, skipped, seen = [], [], {}
+              for index, raw_line in enumerate(raw.decode("utf-8").splitlines(), 1):
+                  text = re.split(r"\s+#", raw_line.strip(), maxsplit=1)[0]
+                  if not text or text.startswith("#"):
+                      continue
+                  try:
+                      parsed = Requirement(text)
+                      pins = list(parsed.specifier)
+                      if parsed.marker or parsed.url or len(pins) != 1 or pins[0].operator != "==" or "*" in pins[0].version:
+                          raise ValueError
+                      key, version = canonicalize_name(parsed.name), str(Version(pins[0].version))
+                  except (InvalidRequirement, InvalidVersion, ValueError):
+                      skipped.append(index)
+                      continue
+                  if key in seen and seen[key] != version:
+                      raise ValueError("Conflicting Python pins")
+                  if key not in seen:
+                      data.append(f"{key}=={version}")
+                      seen[key] = version
+              return data, skipped
+
+
+          def audit(component, workspace, output, meta):
+              with tempfile.TemporaryDirectory() as directory:
+                  home = Path(directory)
+                  env = plain_env(home)
+                  inputs = {path: source_blob(path, meta["revision"], workspace, env) for path in component["paths"]}
+                  meta["audit"]["inputs"] = {path: hashlib.sha256(raw).hexdigest() for path, raw in inputs.items()}
+                  tool = component["tool"]
+                  if tool == "pip-audit":
+                      raw = next(iter(inputs.values()))
+                      resolved = component["scope"] == "resolved_python_lock"
+                      pins, skipped = (locked_python_pins(raw), []) if resolved else python_pins(raw)
+                      meta["audit"]["skipped_lines"] = skipped[:100]
+                      meta["audit"]["skipped_count"] = len(skipped)
+                      if not pins and not resolved:
+                          meta["audit"].update(status="skipped", reason="no_exact_python_pins")
+                          return
+                      # Includes, markers, private indexes and local sources never reach the auditor.
+                      if not resolved and any(line.lstrip().startswith(b"-") for line in raw.splitlines()):
+                          meta["audit"].update(status="skipped", reason="unsupported_python_options")
+                          return
+                      (home / "pins.txt").write_text("\n".join(pins) + "\n", encoding="ascii")
+                      command = ["pip-audit", "--disable-pip", "--no-deps", "-r", "pins.txt",
+                                 "--format", "json", "--progress-spinner", "off", "--timeout", "10"]
+                      status = "complete" if resolved else "partial"
+                      workdir = home
+                  else:
+                      # Revalidate changed inputs before npm sees them or sends dependency names to the registry.
+                      outer = next(path for path in inputs if path.rsplit("/", 1)[-1] == "package-lock.json").removesuffix("package-lock.json")
+                      expected = sorted(set(inputs) - {outer + "package.json", outer + "package-lock.json"})
+                      if validate_npm(outer, inputs, set(inputs) - {outer + "package-lock.json"}) != expected:
+                          meta["audit"].update(status="skipped", reason="unsupported_npm_inputs")
+                          return
+                      for path, raw in inputs.items():
+                          target = home / path[len(outer):]
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          target.write_bytes(raw)
+                      command = ["npm", "audit", "--json", "--package-lock-only", "--ignore-scripts", "--audit-level=info",
+                                 "--registry=https://registry.npmjs.org", "--fetch-retries=1",
+                                 "--fetch-timeout=15000", "--include=dev", "--include=optional", "--include=peer"]
+                      if expected:
+                          command.extend(["--workspaces", "--include-workspace-root"])
+                      status = "complete"
+                      workdir = home
+                  meta["audit"].update(status="failed", reason="auditor_failed")
+                  result = subprocess.run(command, env=env, cwd=workdir, capture_output=True, timeout=300, check=False)
+                  if len(result.stdout) > INPUT_LIMIT:
+                      return
+                  report = json.loads(result.stdout)
+                  if tool == "pip-audit":
+                      records = report.get("dependencies")
+                      if not isinstance(records, list) or any(not isinstance(item.get("vulns"), list) or item.get("skip_reason") for item in records):
+                          return
+                      findings = sum(len(item["vulns"]) for item in records)
+                  else:
+                      findings = report.get("metadata", {}).get("vulnerabilities", {}).get("total")
+                      if report.get("auditReportVersion") != 2 or type(findings) is not int or findings < 0:
+                          return
+                  if report.get("error") or result.returncode != int(findings > 0):
+                      return
+                  (output / f"{tool}.json").write_bytes(result.stdout)
+                  meta["audit"]["status"] = status
+                  meta["audit"].pop("reason")
+
+
+          def run():
+              component = json.loads(os.environ["EVIDENCE_COMPONENT"])
+              audit_tool = component["tool"]
+              output = Path(os.environ["RUNNER_TEMP"]) / "dependency-evidence"
+              output.mkdir()
+              metadata = {
+                  "schema": "samanvaya-dependency-evidence-v1",
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "repository_id": int(os.environ["GITHUB_REPOSITORY_ID"]),
+                  "revision": os.environ["GITHUB_SHA"],
+                  "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+                  "event": os.environ["GITHUB_EVENT_NAME"],
+                  "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "component": component["id"],
+                  "artifact_name": f"dependency-advisories-{component['id']}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+                  "audit": {"tool": audit_tool, "version": PIP_AUDIT_VERSION if audit_tool == "pip-audit" else NPM_VERSION,
+                            "scope": component["scope"], "status": "unavailable", "inputs": {}},
+              }
+              try:
+                  audit(component, Path(os.environ["GITHUB_WORKSPACE"]), output, metadata)
+              except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
+                  print("Dependency audit could not complete safely")
+              metadata["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+              (output / "quality-evidence.json").write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as result:
+                  result.write(f"audit_status={metadata['audit']['status']}\n")
+
+
+          if __name__ == "__main__":
+              if os.environ.get("EVIDENCE_DISCOVERY") == "1":
+                  inventory_job()
+              else:
+                  run()
+
+          SAMANVAYA_AUDIT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-advisories-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-evidence/*.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Report auditor failure
+        if: steps.audit.outputs.audit_status == 'failed'
+        run: exit 1
