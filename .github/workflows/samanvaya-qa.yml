@@ -24,8 +24,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f backend/requirements.txt ]; then pip install -r backend/requirements.txt; fi
+          for f in requirements.txt requirements-dev.txt backend/requirements.txt backend/requirements-dev.txt; do
+            if [ -f "$f" ]; then pip install -r "$f"; fi
+          done
+          # Samanvaya runs pytest itself, so it must exist even when the project lists it nowhere.
+          python -m pip show pytest >/dev/null 2>&1 || python -m pip install pytest
 
           if [ -f package.json ]; then
             npm ci || npm install
