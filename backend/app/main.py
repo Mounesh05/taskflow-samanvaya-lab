@@ -5,7 +5,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from .algorithms import built_in_sort_by_priority, linear_search
-from .models import Task, TaskCreate, TaskUpdate
+from .models import Task, TaskCreate, TaskStatus, TaskUpdate
 from .storage import TaskRepository, get_repository
 
 app = FastAPI(
@@ -36,11 +36,15 @@ def list_tasks(
     ],
     search: str = "",
     sort_priority: bool = False,
+    status: TaskStatus | None = None,
 ):
     tasks = [
         Task(**row)
         for row in repository.list_tasks()
     ]
+
+    if status:
+        tasks = [task for task in tasks if task.status == status]
 
     if search:
         tasks = linear_search(tasks, search)

@@ -78,3 +78,21 @@ def test_missing_task_returns_404():
             assert response.status_code == 404
     finally:
         app.dependency_overrides.clear()
+
+
+def test_status_filter_returns_only_matching_tasks():
+    repository = FakeRepository()
+    repository.create_task("Write tests", 3)
+    finished = repository.create_task("Ship filter", 5)
+    repository.update_status(finished["id"], "done")
+    app.dependency_overrides[get_repository] = lambda: repository
+
+    try:
+        with TestClient(app) as client:
+            done = client.get("/tasks", params={"status": "done"}).json()
+            assert [task["title"] for task in done] == ["Ship filter"]
+
+            unknown = client.get("/tasks", params={"status": "archived"})
+            assert unknown.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
