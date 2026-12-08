@@ -1,11 +1,12 @@
 
-from typing import Annotated
+from collections import Counter
+from typing import Annotated, get_args
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from .algorithms import built_in_sort_by_priority, linear_search
-from .models import Task, TaskCreate, TaskUpdate
+from .models import Task, TaskCreate, TaskStatus, TaskUpdate
 from .storage import TaskRepository, get_repository
 
 app = FastAPI(
@@ -49,6 +50,17 @@ def list_tasks(
         tasks = built_in_sort_by_priority(tasks)
 
     return tasks
+
+
+@app.get("/tasks/counts", response_model=dict[TaskStatus, int])
+def count_tasks(
+    repository: Annotated[
+        TaskRepository, Depends(get_repository)
+    ],
+):
+    counts = Counter(row["status"] for row in repository.list_tasks())
+
+    return {status: counts[status] for status in get_args(TaskStatus)}
 
 
 @app.post("/tasks", response_model=Task, status_code=201)

@@ -78,3 +78,16 @@ def test_missing_task_returns_404():
             assert response.status_code == 404
     finally:
         app.dependency_overrides.clear()
+
+
+def test_counts_include_empty_statuses():
+    repository = FakeRepository()
+    repository.create_task("Write tests", 3)
+    app.dependency_overrides[get_repository] = lambda: repository
+
+    try:
+        with TestClient(app) as client:
+            counts = client.get("/tasks/counts").json()
+            assert counts == {"todo": 1, "in_progress": 0, "done": 0}
+    finally:
+        app.dependency_overrides.clear()
